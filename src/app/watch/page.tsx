@@ -17,6 +17,7 @@ const PlayerShell = dynamic(() => import('@/components/player-shell').then((m) =
 });
 import { EmptyState, LoadingState, Spinner } from '@/components/states';
 import { SwitchSourceModal } from '@/components/switch-source';
+import { EpisodeDownloadDrawer } from '@/components/episode-download-drawer';
 import { SkipMarkPanel } from '@/components/skip-mark-panel';
 import {
   endingTailSeconds,
@@ -71,6 +72,7 @@ function WatchContent() {
   const [reversed, setReversed] = useState(false);
   const [switchOpen, setSwitchOpen] = useState(false);
   const [skipPanelOpen, setSkipPanelOpen] = useState(false);
+  const [episodeDownloadOpen, setEpisodeDownloadOpen] = useState(false);
   // 播放器对外暴露的精确时间读取接口（「记录当前」用），随播放器卸载置空
   const playerApiRef = useRef<PlayerSkipApi | null>(null);
   // 播放框：小屏「跳过标记」抽屉要按它的底边算剩余高度，避免压住画面
@@ -318,6 +320,13 @@ function WatchContent() {
               <span className="hidden sm:inline">下载本集</span>
               <span className="sr-only sm:hidden">下载本集</span>
             </button>
+            {episodes.length > 1 && (
+              <button className="btn-ghost btn-sm" onClick={() => setEpisodeDownloadOpen(true)}>
+                <Icon name="menu" className="w-4 h-4 sm:hidden" />
+                <span className="hidden sm:inline">下载剧集</span>
+                <span className="sr-only sm:hidden">下载剧集</span>
+              </button>
+            )}
             <button className="btn-ghost btn-sm" onClick={() => setSwitchOpen(true)}>
               切换资源
             </button>
@@ -391,6 +400,11 @@ function WatchContent() {
               >
                 下一集
               </button>
+              {episodes.length > 1 && (
+                <button className="btn-ghost btn-sm" onClick={() => setEpisodeDownloadOpen(true)}>
+                  下载剧集
+                </button>
+              )}
               <button
                 className={cn('btn-ghost btn-sm', skipPanelOpen && 'bg-chip text-content')}
                 aria-expanded={skipPanelOpen}
@@ -493,6 +507,16 @@ function WatchContent() {
           currentVodId={vodId}
           currentIndex={currentIndex}
           onClose={() => setSwitchOpen(false)}
+        />
+      )}
+
+      {episodes.length > 1 && (
+        <EpisodeDownloadDrawer
+          open={episodeDownloadOpen}
+          onClose={() => setEpisodeDownloadOpen(false)}
+          title={videoTitle}
+          episodes={episodes}
+          currentIndex={currentIndex}
         />
       )}
     </div>

@@ -62,6 +62,15 @@ export interface DownloadTaskEntry {
   title: string;
   /** 输出格式 */
   format: 'TS' | 'MP4';
+  /**
+   * 批量下载批次 id：同一批的任务共享一个目录句柄，
+   * 面板据此展示「第几集 / 共几集」，也便于整批取消或恢复。
+   */
+  batchId?: string;
+  /** 在剧集列表里的真实下标（0 基） */
+  episodeIndex?: number;
+  /** 该剧总集数：用于「3/12」这类展示 */
+  episodeTotal?: number;
   status: DownloadStatus;
   /**
    * 是否已确认落盘：FS Access 直写为 true；内存聚合只能「发起」浏览器下载、
