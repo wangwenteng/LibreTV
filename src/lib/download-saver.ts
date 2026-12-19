@@ -33,6 +33,15 @@ export function supportsFileSystemAccess(): boolean {
   return typeof window !== 'undefined' && 'showSaveFilePicker' in window;
 }
 
+/**
+ * 目录选择器（批量下载用）。
+ * 单文件选择器每集都要弹一次、且只有第一次还在用户手势内；批量下载改为
+ * 一次选定目录，之后每集各自在该目录下建文件，一次交互写完整个批次。
+ */
+export function supportsDirectoryPicker(): boolean {
+  return typeof window !== 'undefined' && 'showDirectoryPicker' in window;
+}
+
 export function detectSavingCapability(): 'fs-access' | 'memory' {
   return supportsFileSystemAccess() ? 'fs-access' : 'memory';
 }
@@ -158,4 +167,56 @@ export async function pickSaveTarget(filename: string, estimatedBytes?: number):
     }
   }
   return createMemoryTarget(filename);
+}
+
+/**
+ * 选择保存目录。同样必须在用户手势内调用（点击处理器里第一个 await）。
+ * 用户取消时抛 UserCancelledError。
+ */
+export async function pickSaveDirectory(): Promise<FileSystemDirectoryHandle> {
+  const picker = (
+    window as unknown as {
+      showDirectoryPicker: (opts?: { mode?: 'read' | 'readwrite'; id?: string }) => Promise<FileSystemDirectoryHandle>;
+    }
+  ).showDirectoryPicker;
+  try {
+    return await picker({ mode: 'readwrite', id: 'libretv-downloads' });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new UserCancelledError();
+    }
+    throw err;
+  }
+}
+
+/**
+ * 在已选定的目录里为单个文件创建保存目标。
+ * 与 pickSaveTarget 的 fs 分支等价（kind 仍为 'fs'，落盘语义一致），
+ * 区别只是句柄来自批次共享的目录，而不是每集弹一次文件选择器。
+ */
+export async function createDirectoryTarget(
+  dir: FileSystemDirectoryHandle,
+  filename: string
+): Promise<SaveTarget> {
+  const handle = await dir.getFileHandle(filename, { create: true });
+  const writable = await handle.createWritable();
+  const writer = writable.getWriter();
+  return {
+    kind: 'fs',
+    filename,
+    async write(data) {
+      await writer.write(data);
+    },
+    async close() {
+      await writer.close();
+    },
+    async abort() {
+      try {
+        await writer.abort();
+      } catch {
+        /* 已关闭则忽略 */
+      }
+    },
+    savedUrl: () => null,
+  };
 }

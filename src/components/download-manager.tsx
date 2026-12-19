@@ -15,6 +15,7 @@ import {
 import { loadDownloadSettings, saveDownloadSettings } from '@/lib/download-settings';
 import { createInvalidSaveTarget, DownloadTargetRegistry } from '@/lib/download-targets';
 import {
+  createDirectoryTarget,
   detectSavingCapability,
   pickSaveTarget,
   releaseSavedBlob,
@@ -38,6 +39,7 @@ const MAX_CONCURRENT_DOWNLOADS = 3;
 /** 进度落库节流间隔：整集动辄上千分片，逐片「写库 + 全量查询 + setState」会把长任务页面拖垮 */
 const PROGRESS_PERSIST_INTERVAL_MS = 1000;
 const ADD_TASK_EVENT = 'libretv:add-download';
+const ADD_BATCH_EVENT = 'libretv:add-download-batch';
 const SHOW_MANAGER_EVENT = 'libretv:show-download-manager';
 export const DOWNLOADS_UPDATED_EVENT = 'libretv:downloads-updated';
 
@@ -45,6 +47,25 @@ export interface AddDownloadPayload {
   url: string;
   title: string;
   format?: 'TS' | 'MP4';
+}
+
+/** 批量入队的一项：url + 展示标题 + 集数下标 */
+export interface BatchDownloadItem {
+  url: string;
+  title: string;
+  episodeIndex: number;
+  episodeTotal: number;
+}
+
+/**
+ * 批量入队。目录句柄必须在用户手势内先选好（`pickSaveDirectory()`），
+ * 之后整批共用它：每集启动时在该目录里各建一个文件，不再逐集弹窗。
+ */
+export interface BatchDownloadPayload {
+  batchId: string;
+  directory: FileSystemDirectoryHandle;
+  format?: 'MP4';
+  items: BatchDownloadItem[];
 }
 
 /** 运行中的任务句柄（不进持久化） */
@@ -72,9 +93,20 @@ export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose:
    * 页面刷新后 Blob 随之丢失，此时「保存到设备」降级为「重新下载」。
    */
   const savedTargets = useRef(new Map<string, SaveTarget>());
+  /**
+   * 批量下载的目录句柄（batchId → 目录）。任务启动时据此建文件；
+   * 批次内所有记录被删除后即释放，避免长期持有文件系统授权。
+   */
+  const batchDirectories = useRef(new Map<string, FileSystemDirectoryHandle>());
 
   const refresh = useCallback(() => {
-    void db.downloads.orderBy('createdAt').reverse().toArray().then(setTasks);
+    void db.downloads.orderBy('createdAt').reverse().toArray().then((rows) => {
+      setTasks(rows);
+      const alive = new Set(rows.map((r) => r.batchId).filter((id): id is string => Boolean(id)));
+      for (const id of batchDirectories.current.keys()) {
+        if (!alive.has(id)) batchDirectories.current.delete(id);
+      }
+    });
   }, []);
 
   const updateEntry = useCallback(async (id: string, patch: Partial<DownloadTaskEntry>) => {
@@ -99,7 +131,24 @@ export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose:
       if (running.current.has(entry.id)) return;
       // 目标在用户手势内选好并按 taskId 排队。取走即移交所有权：成功时由
       // runDownloadJob close，失败/取消时由本函数或 onCancel abort。
-      const target = targets.current.takePending(entry.id) ?? createInvalidSaveTarget();
+      let target = targets.current.takePending(entry.id);
+      // 批量任务没有逐集登记目标：目录在批次创建时统一选好，这里即时建文件。
+      // 权限被撤销（刷新后未重新授权）或目录被删时建不出来，落到失效目标，
+      // 由面板的「继续」引导重新选择，绝不静默丢数据。
+      if (!target && entry.batchId) {
+        const dir = batchDirectories.current.get(entry.batchId);
+        if (dir) {
+          try {
+            target = await createDirectoryTarget(
+              dir,
+              `${entry.title}.${entry.format.toLowerCase()}`
+            );
+          } catch {
+            target = undefined;
+          }
+        }
+      }
+      if (!target) target = createInvalidSaveTarget();
       const abort = new AbortController();
       const pause = new PauseResumeController();
       running.current.set(entry.id, { abort, pause, target });
@@ -247,6 +296,63 @@ export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose:
     };
   }, [refresh, scheduleNext, toast]);
 
+  // —— 事件：批量入队（目录已在用户手势内选好，无需再弹窗） ——
+  useEffect(() => {
+    const onAddBatch = (e: Event) => {
+      const detail = (e as CustomEvent<BatchDownloadPayload>).detail;
+      if (!detail?.directory || !detail.items?.length) return;
+      if (!supportsChunkCache()) {
+        toast('当前环境不支持下载缓存（需通过 HTTPS 访问），无法下载', 'error');
+        return;
+      }
+      void (async () => {
+        // 已在本机的集不重复入队：完成/排队/下载中都算「已有」，
+        // 失败的允许重试，所以只看非 error 记录。
+        const existing = await db.downloads.toArray();
+        const queued = new Set(existing.filter((t) => t.status !== 'error').map((t) => t.url));
+        const items = detail.items.filter((it) => it.url && !queued.has(it.url));
+        if (items.length === 0) {
+          toast('所选剧集都已在下载列表里', 'info');
+          return;
+        }
+
+        batchDirectories.current.set(detail.batchId, detail.directory);
+        const format = detail.format ?? 'MP4';
+        // createdAt 递增：调度器按它排队，保证批次内按集数顺序下载。
+        // 同一毫秒内批量写入会让顺序变成随机，所以显式 +i。
+        const base = Date.now();
+        const entries: DownloadTaskEntry[] = items.map((it, i) => ({
+          id: `dl_${base + i}_${Math.random().toString(36).slice(2, 8)}`,
+          url: it.url,
+          title: it.title,
+          format,
+          batchId: detail.batchId,
+          episodeIndex: it.episodeIndex,
+          episodeTotal: it.episodeTotal,
+          status: 'waiting',
+          finished: 0,
+          total: 0,
+          errorNum: 0,
+          createdAt: base + i,
+          updatedAt: base + i,
+        }));
+        await db.downloads.bulkPut(entries);
+        refresh();
+        scheduleNext();
+        const skipped = detail.items.length - items.length;
+        toast(
+          `已加入 ${items.length} 集下载队列${skipped > 0 ? `（跳过 ${skipped} 集已存在）` : ''}`,
+          'success'
+        );
+      })();
+    };
+
+    window.addEventListener(ADD_BATCH_EVENT, onAddBatch);
+    return () => {
+      window.removeEventListener(ADD_BATCH_EVENT, onAddBatch);
+    };
+  }, [refresh, scheduleNext, toast]);
+
   // 抽屉打开时：刷新保存能力与任务列表，并启动排队中的任务
   useEffect(() => {
     if (!isOpen) return;
@@ -386,7 +492,7 @@ export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose:
         </p>
         {tasks.length === 0 && (
           <div className="py-10 text-center text-sm text-faint">
-            暂无下载任务。在播放页点击「下载本集」开始。
+            暂无下载任务。在播放页点击「下载本集」或「下载剧集」开始。
           </div>
         )}
         {tasks.map((t) => (
@@ -471,6 +577,11 @@ export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose:
 /** 播放页等处调用：把一集加入下载队列（必须在用户手势内调用） */
 export function enqueueDownload(payload: AddDownloadPayload): void {
   window.dispatchEvent(new CustomEvent(ADD_TASK_EVENT, { detail: payload }));
+}
+
+/** 播放页「下载剧集」调用：整批入队。目录句柄须在用户手势内预先选好。 */
+export function enqueueBatchDownload(payload: BatchDownloadPayload): void {
+  window.dispatchEvent(new CustomEvent(ADD_BATCH_EVENT, { detail: payload }));
 }
 
 /** header 等处调用：打开下载管理器 */
