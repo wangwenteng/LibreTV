@@ -18,6 +18,7 @@ export type IconName =
   | 'clock'
   | 'check'
   | 'arrowDown'
+  | 'arrowUp'
   | 'undo'
   | 'trash'
   | 'filter'
@@ -82,6 +83,9 @@ const PATHS: Record<IconName, ReactNode> = {
   check: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="m4.5 12.75 6 6 9-13.5" />,
   arrowDown: (
     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 14l-7 7m0 0l-7-7m7 7V3" />
+  ),
+  arrowUp: (
+    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 10l7-7m0 0l7 7m-7-7v18" />
   ),
   undo: (
     <path
